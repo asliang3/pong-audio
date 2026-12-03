@@ -11,8 +11,8 @@
 
     DEBUGGING:
 
-    Type "setgame 1" at the prompt to start, or hold a neutral-pitch hum,
-    release it, and say "start" after the listening beep.
+    Type "setgame 1" at the prompt to start, or hum between the ball-tone
+    limits, release it, and say "start" after the listening beep.
 
 """
 import pyaudio
@@ -88,6 +88,7 @@ game_state = {
 }
 
 announcements = Queue()
+score_announcements = deque()
 game_paused = threading.Event()
 sound_effects = deque(maxlen=8)
 
@@ -125,10 +126,9 @@ def on_receive_ballbounce(address, *args):
 def on_receive_scores(address, *args):
     scores = (args[0], args[1])
     with state_lock:
-        changed = scores != game_state["scores"]
-        game_state["scores"] = scores
-    if changed:
-        sound_effects.append("score")
+        if scores != game_state["scores"]:
+            game_state["scores"] = scores
+            score_announcements.append(scores)
     print("> scores now: " + str(args[0]) + " vs. " + str(args[1]))
 
 def on_receive_level(address, *args):
@@ -198,6 +198,9 @@ PADDLE_SPEED = 300
 # example 1: speech recognition functions using google api
 # -------------------------------------#
 MIC_BLOCK = 1024
+PITCH_BLOCKS = 3
+MIN_PITCH_HZ = 55
+MAX_PITCH_HZ = 600
 HUM_TO_ARM_SECONDS = 0.55
 
 voice_jobs = Queue(maxsize=1)
@@ -269,49 +272,55 @@ def volume_from_sound(frame):
     """Estimate volume of a frame of audio by Returning the RMS amplitude of the audio buffer (called frame in the argument)."""
     return np.sqrt(np.mean(frame**2))
 
-def pitch_from_fft(frame, sample_rate):
-    # This solution borrows heavily from code found online, then adapted by Prof. Lopes (to get rid of aubio library, which we used prior to 2025)
-    """
-    Estimate pitch from a frame of audio using FFT peak detection.
-    frame: 1D numpy array of floats (mono audio)
-    sample_rate: int
-    """
+def estimate_pitch(frame, sample_rate):
+    """Estimate the fundamental pitch from repeating patterns in the waveform."""
+    max_lag = min(int(sample_rate / MIN_PITCH_HZ) + 2, len(frame) // 2)
+    if max_lag < 3:
+        return 0.0
+    samples = frame.astype(np.float64)
+    samples -= samples.mean()
 
-    # Safety check
-    if len(frame) == 0:
+    # A YIN-style difference between the signal and each delayed copy.
+    lags = np.arange(max_lag + 1)
+    fft_size = 1 << (2 * len(samples) - 1).bit_length()
+    spectrum = np.fft.rfft(samples, n=fft_size)
+    correlation = np.fft.irfft(abs(spectrum) ** 2, n=fft_size)[:max_lag + 1]
+    energy = np.concatenate(([0.0], np.cumsum(samples ** 2)))
+    window_energy = energy[len(samples) - lags] + energy[-1] - energy[lags]
+    differences = np.maximum(window_energy - 2 * correlation, 0)
+
+    cumulative = np.cumsum(differences[1:])
+    scores = np.ones(len(lags))
+    np.divide(
+        differences[1:] * lags[1:], cumulative, out=scores[1:], where=cumulative > 0
+    )
+    minima = np.flatnonzero(
+        (scores[1:-1] < scores[:-2]) & (scores[1:-1] <= scores[2:])
+    ) + 1
+    candidates = minima[scores[minima] < 0.18]
+    if not candidates.size:
         return 0.0
 
-    # Windowing to reduce spectral leakage
-    window = np.hanning(len(frame))
-    windowed = frame * window
+    # Prefer the shortest convincing period, with room for a strong overtone.
+    candidate_scores = scores[candidates]
+    best_score = candidate_scores.min()
+    lag = candidates[candidate_scores <= best_score + 0.015][0]
+    first_lag = candidates[0]
+    if lag != first_lag:
+        # Check that a longer period has its own spectral peak. Two unrelated
+        # tones (for example, the player's hum and the ball) can also repeat.
+        magnitude = abs(np.fft.rfft(samples * np.hanning(len(samples)), n=fft_size))
+        lower_bin = round(fft_size / lag)
+        first_bin = round(fft_size / first_lag)
+        lower_peak = magnitude[lower_bin - 1:lower_bin + 2].max()
+        first_peak = magnitude[first_bin - 1:first_bin + 2].max()
+        if lower_peak < 0.08 * first_peak:
+            lag = first_lag
 
-    # FFT
-    fft = np.fft.rfft(windowed)
-    mag = np.abs(fft)
-
-    # Ignore DC and find peak
-    mag[0] = 0       # kill DC
-    peak_index = np.argmax(mag)
-
-    # If peak is at boundary, no interpolation possible
-    if peak_index <= 0 or peak_index >= len(mag) - 1:
-        return (peak_index * sample_rate) / len(frame)
-
-    # --- Parabolic interpolation ---
-    # Given three magnitude points: left, center, right
-    alpha = mag[peak_index - 1]
-    beta  = mag[peak_index]
-    gamma = mag[peak_index + 1]
-
-    # Parabolic peak offset relative to center index
-    p = 0.5 * (alpha - gamma) / (alpha - 2*beta + gamma)
-
-    # Interpolated bin
-    true_index = peak_index + p
-
-    # Frequency in Hz
-    freq = true_index * sample_rate / len(frame)
-    return freq
+    left, middle, right = scores[lag - 1:lag + 2]
+    curvature = left - 2 * middle + right
+    offset = 0.5 * (left - right) / curvature if curvature > 0 else 0.0
+    return sample_rate / (lag + offset)
 
 
 # Microphone input
@@ -321,21 +330,21 @@ def read_microphone():
     return np.frombuffer(data, dtype=np.float32)
 
 def record_voice_command():
+    # Wait for the command hum to end before playing the listening cue.
+    release_by = time.monotonic() + 2.0
+    quiet_frames = 0
+    while not quit and time.monotonic() < release_by:
+        if volume_from_sound(read_microphone()) < MIN_VOLUME:
+            quiet_frames += 1
+            if quiet_frames == 4:
+                break
+        else:
+            quiet_frames = 0
+    else:
+        return
+
     command_listening.set()
     try:
-        # Wait for the neutral hum to end before playing the listening cue.
-        release_by = time.monotonic() + 2.0
-        quiet_frames = 0
-        while not quit and time.monotonic() < release_by:
-            if volume_from_sound(read_microphone()) < MIN_VOLUME:
-                quiet_frames += 1
-                if quiet_frames == 4:
-                    break
-            else:
-                quiet_frames = 0
-        else:
-            return
-
         command_cue_finished.clear()
         command_cue_requested.set()
         cue_deadline = time.monotonic() + 2.0
@@ -372,6 +381,7 @@ def record_voice_command():
         command_listening.clear()
 
 def sense_microphone():
+    pitch_blocks = deque(maxlen=PITCH_BLOCKS)
     pitches = deque(maxlen=3)
     target_y = None
     neutral_since = None
@@ -382,36 +392,46 @@ def sense_microphone():
     while not quit:
         samples = read_microphone()
         volume = volume_from_sound(samples)
-        pitch = pitch_from_fft(samples, sample_rate) if volume >= MIN_VOLUME else 0.0
+        pitch = 0.0
+        if volume >= MIN_VOLUME:
+            pitch_blocks.append(samples)
+            if len(pitch_blocks) == pitch_blocks.maxlen:
+                pitch = estimate_pitch(np.concatenate(pitch_blocks), sample_rate)
+        else:
+            pitch_blocks.clear()
+
+        if MIN_PITCH_HZ <= pitch <= MAX_PITCH_HZ:
+            pitches.append(pitch)
+        else:
+            pitches.clear()
 
         now = time.monotonic()
         elapsed = min(now - last_frame, 0.05)
         last_frame = now
 
         if debug and now >= next_debug:
-            print(f"Pitch: {pitch:.0f} Hz  Volume: {volume:.3f}")
+            detected_pitch = f"{np.median(pitches):.0f} Hz" if pitches else "--"
+            print(f"Pitch: {detected_pitch}  Volume: {volume:.3f}")
             next_debug = now + 0.25
 
-        if 70 <= pitch <= 600:
-            pitches.append(pitch)
-        else:
-            pitches.clear()
-
-        stable_pitch = len(pitches) == pitches.maxlen
         direction = 0
-        if stable_pitch:
+        command_pitch_held = False
+        if len(pitches) == pitches.maxlen:
             smoothed = np.median(pitches)
-            if smoothed >= HIGH_HUM:
+            if BALL_HUM_BOTTOM_HZ < smoothed < BALL_HUM_TOP_HZ:
+                command_pitch_held = True
+            elif smoothed >= HIGH_HUM:
                 direction = -1
             elif smoothed <= LOW_HUM:
                 direction = 1
 
         # Check for commands before checking whether the paddle can move.
-        if stable_pitch and direction == 0 and not voice_busy.is_set():
+        if command_pitch_held and not voice_busy.is_set():
             if neutral_since is None:
                 neutral_since = now
             elif now - neutral_since >= HUM_TO_ARM_SECONDS:
                 record_voice_command()
+                pitch_blocks.clear()
                 pitches.clear()
                 neutral_since = None
                 target_y = None
@@ -448,8 +468,8 @@ def sense_microphone():
 
 # AUDIO OUTPUT
 
-BALL_HUM_BOTTOM_HZ = 660
-BALL_HUM_TOP_HZ = 1320
+BALL_HUM_BOTTOM_HZ = 200
+BALL_HUM_TOP_HZ = 300
 BALL_HUM_VOLUME = 0.06
 
 
@@ -481,8 +501,12 @@ def load_clip(path):
 def load_game_audio():
     folder = Path(__file__).resolve().parent
     voices = folder / "voice_clips"
-    names = [f"paddle_{row:02d}" for row in range(1, 21)]
-    names.extend(["frozen", "big_ready", "big_active"])
+    names = [
+        f"{voice}_{number:02d}"
+        for voice in ("paddle", "ball")
+        for number in range(1, 21)
+    ]
+    names.extend(["frozen", "big_ready", "big_active", "score_intro", "score_zero", "score_to"])
     clips = {name: load_clip(voices / f"{name}.wav") for name in names}
 
     for level in (1, 2, 3):
@@ -495,6 +519,19 @@ def load_game_audio():
     clips["paddle"] = load_clip(effects / "ping_pong_8bit_plop.wav")
     clips["score"] = load_clip(effects / "ping_pong_8bit_peeeeeep.wav")
     return clips
+
+
+def make_score_announcement(scores, clips):
+    parts = [0.4 * clips["score"], clips["score_intro"]]
+    for index, score in enumerate(scores):
+        if index:
+            parts.append(clips["score_to"])
+        # Scores above twenty use the same voice, one digit at a time.
+        numbers = (score,) if score <= 20 else map(int, str(score))
+        for number in numbers:
+            name = f"ball_{number:02d}" if number else "score_zero"
+            parts.append(clips[name])
+    return np.concatenate(parts)
 
 
 def audio_worker(output, clips):
@@ -512,8 +549,8 @@ def audio_worker(output, clips):
 
     speech = np.zeros(0, dtype=np.float32)
     effect = np.zeros(0, dtype=np.float32)
+    cue = np.zeros(0, dtype=np.float32)
     speech_pan = centered
-    playing_command_cue = False
     last_paddle_word = None
     paddle_row = None
     paddle_changed_at = 0.0
@@ -535,24 +572,28 @@ def audio_worker(output, clips):
             last_paddle_word = None
         target_hum_hz = hum_hz
         target_hum_gains = silent
+        if playing and ball is not None:
+            ball_x, ball_y = ball
+            height = 1 - np.clip(ball_y / 450, 0, 1)
+            target_hum_hz = BALL_HUM_BOTTOM_HZ * pitch_ratio ** height
+            target_hum_gains = BALL_HUM_VOLUME * pan_gains(ball_x)
+            if debug and not hum_gains.any():
+                print(f"> ball tone started at {target_hum_hz:.0f} Hz (gain {BALL_HUM_VOLUME:g})")
+
         if listening or not playing:
             effect = effect[:0]
             sound_effects.clear()
-        else:
-            if ball is not None:
-                ball_x, ball_y = ball
-                height = 1 - np.clip(ball_y / 450, 0, 1)
-                target_hum_hz = BALL_HUM_BOTTOM_HZ * pitch_ratio ** height
-                target_hum_gains = BALL_HUM_VOLUME * pan_gains(ball_x)
-            if effect.size == 0 and sound_effects:
-                effect = clips[sound_effects.popleft()]
+        elif effect.size == 0 and sound_effects:
+            effect = clips[sound_effects.popleft()]
+
+        if command_cue_requested.is_set():
+            command_cue_requested.clear()
+            cue = command_cue
 
         if speech.size == 0:
             speech_pan = centered
-            if command_cue_requested.is_set():
-                command_cue_requested.clear()
-                speech = command_cue
-                playing_command_cue = True
+            if score_announcements:
+                speech = make_score_announcement(score_announcements.popleft(), clips)
             elif not listening:
                 try:
                     announcement = announcements.get_nowait()
@@ -573,6 +614,7 @@ def audio_worker(output, clips):
                     last_paddle_word = paddle_row
 
         # Smooth pitch and pan changes without restarting the tone.
+        frequencies = np.full(block_size, target_hum_hz, dtype=np.float32)
         frequencies = hum_hz + ramp * (target_hum_hz - hum_hz)
         phase_steps = radians_per_hz * frequencies
         phase_offsets = np.cumsum(phase_steps, dtype=np.float64) - phase_steps
@@ -584,14 +626,16 @@ def audio_worker(output, clips):
         hum_gains = target_hum_gains
         speech_chunk = speech[:block_size]
         effect_chunk = effect[:block_size]
+        cue_chunk = cue[:block_size]
         block[:len(speech_chunk)] += 0.6 * speech_chunk[:, None] * speech_pan
         block[:len(effect_chunk)] += 0.25 * effect_chunk[:, None]
+        block[:len(cue_chunk)] += 0.6 * cue_chunk[:, None]
         speech = speech[block_size:]
         effect = effect[block_size:]
+        cue = cue[block_size:]
 
         output.write(block.tobytes())
-        if playing_command_cue and speech.size == 0:
-            playing_command_cue = False
+        if cue_chunk.size and cue.size == 0:
             command_cue_finished.set()
 
 
