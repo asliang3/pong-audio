@@ -11,8 +11,8 @@
 
     DEBUGGING:
 
-    Type "setgame 1" at the prompt to start, or hum between the ball-tone
-    limits, release it, and say "start" after the listening beep.
+    Type "setgame 1" at the prompt to start, or hum between LOW_HUM and
+    HIGH_HUM, release it, and say "start" after the listening beep.
 
 """
 import pyaudio
@@ -80,6 +80,7 @@ PLAYER_NUMBER = 1 if mode == 'p1' else 2
 state_lock = threading.Lock()
 game_state = {
     "playing": False,
+    "level": None,
     "ball_position": None,
     "paddle_position": None,
     "big_paddle_active": False,
@@ -134,6 +135,8 @@ def on_receive_scores(address, *args):
 def on_receive_level(address, *args):
     level = args[0]
     if level in (1, 2, 3):
+        with state_lock:
+            game_state["level"] = level
         announcements.put(f"level_{level}")
     print("> level now: " + str(args[0]))
 
@@ -189,8 +192,8 @@ dispatcher_player.map("/p2bigpaddle", on_receive_p2_bigpaddle)
 
 # CONTROL
 
-LOW_HUM = 100
-HIGH_HUM = 200
+LOW_HUM = 200
+HIGH_HUM = 300
 MIN_VOLUME = 0.01
 PADDLE_SPEED = 300
 
@@ -224,10 +227,17 @@ def run_voice_command(command):
 
     with state_lock:
         playing = game_state["playing"]
+        level = game_state["level"]
         big_paddle_ready = (
             game_state["powerup"] == PLAYER_NUMBER + 2
             and not game_state["big_paddle_active"]
         )
+
+    if phrase == "current level":
+        if playing:
+            return False
+        announcements.put(f"level_{level}" if level is not None else "level_unknown")
+        return True
 
     if phrase in ("easy", "hard", "insane"):
         if playing:
@@ -244,12 +254,22 @@ def run_voice_command(command):
 
     return False
 
+def announce_command_failure(timed_out=False):
+    if not timed_out:
+        announcements.put("command_error")
+        return
+
+    with state_lock:
+        playing = game_state["playing"]
+    announcements.put("command_hint_playing" if playing else "command_hint_menu")
+
+
 def listen_to_speech():
     r = sr.Recognizer()
     r.operation_timeout = 2.5
     while not quit:
         try:
-            frames = voice_jobs.get(timeout=0.1)
+            frames, timed_out = voice_jobs.get(timeout=0.1)
         except Empty:
             continue
         try:
@@ -258,9 +278,9 @@ def listen_to_speech():
             phrase = r.recognize_google(audio)
             print(f"> heard: {phrase}")
             if not quit and not run_voice_command(phrase):
-                announcements.put("command_error")
+                announce_command_failure(timed_out)
         except sr.UnknownValueError:
-            announcements.put("command_error")
+            announce_command_failure(timed_out)
         except (sr.RequestError, OSError) as error:
             print(f"> speech recognition failed: {error}")
             announcements.put("command_error")
@@ -359,6 +379,7 @@ def record_voice_command():
         record_by = time.monotonic() + 4.0
         last_voice_at = None
         frames = []
+        timed_out = True
 
         while not quit and time.monotonic() < record_by:
             samples = read_microphone()
@@ -367,15 +388,16 @@ def record_voice_command():
             if volume_from_sound(samples) >= MIN_VOLUME:
                 last_voice_at = now
             elif last_voice_at is not None and now - last_voice_at >= 0.7:
+                timed_out = False
                 break
 
         if quit:
             return
         if last_voice_at is None:
-            announcements.put("command_error")
+            announce_command_failure(timed_out=True)
         else:
             voice_busy.set()
-            voice_jobs.put_nowait(np.concatenate(frames))
+            voice_jobs.put_nowait((np.concatenate(frames), timed_out))
     finally:
         command_cue_requested.clear()
         command_listening.clear()
@@ -418,7 +440,7 @@ def sense_microphone():
         command_pitch_held = False
         if len(pitches) == pitches.maxlen:
             smoothed = np.median(pitches)
-            if BALL_HUM_BOTTOM_HZ < smoothed < BALL_HUM_TOP_HZ:
+            if LOW_HUM < smoothed < HIGH_HUM:
                 command_pitch_held = True
             elif smoothed >= HIGH_HUM:
                 direction = -1
@@ -468,8 +490,8 @@ def sense_microphone():
 
 # AUDIO OUTPUT
 
-BALL_HUM_BOTTOM_HZ = 200
-BALL_HUM_TOP_HZ = 300
+BALL_HUM_BOTTOM_HZ = 100
+BALL_HUM_TOP_HZ = 400
 BALL_HUM_VOLUME = 0.06
 
 
@@ -506,11 +528,13 @@ def load_game_audio():
         for voice in ("paddle", "ball")
         for number in range(1, 21)
     ]
-    names.extend(["frozen", "big_ready", "big_active", "score_intro", "score_zero", "score_to"])
+    names.extend([
+        "frozen", "big_ready", "big_active", "score_intro", "score_zero", "score_to",
+        "level_1", "level_2", "level_3", "level_unknown",
+        "command_hint_playing", "command_hint_menu",
+    ])
     clips = {name: load_clip(voices / f"{name}.wav") for name in names}
 
-    for level in (1, 2, 3):
-        clips[f"level_{level}"] = clips[f"paddle_{level:02d}"]
     clips["opponent_big_active"] = clips["big_active"]
     clips["command_error"] = make_tone(370, 0.16, 0.25)
 
@@ -552,21 +576,13 @@ def audio_worker(output, clips):
     cue = np.zeros(0, dtype=np.float32)
     speech_pan = centered
     last_paddle_word = None
-    paddle_row = None
-    paddle_changed_at = 0.0
 
     while not quit:
-        now = time.monotonic()
         listening = command_listening.is_set()
         with state_lock:
             playing = game_state["playing"]
             ball = game_state["ball_position"]
             paddles = game_state["paddle_position"]
-
-        current_row = row_for(paddles[PLAYER_NUMBER - 1]) if paddles else None
-        if current_row != paddle_row:
-            paddle_row = current_row
-            paddle_changed_at = now
 
         if not playing:
             last_paddle_word = None
@@ -604,14 +620,12 @@ def audio_worker(output, clips):
                     speech = clips[announcement]
                     if announcement == "opponent_big_active":
                         speech_pan = opponent_pan
-                elif (
-                    playing
-                    and paddle_row is not None
-                    and paddle_row != last_paddle_word
-                    and now - paddle_changed_at >= 0.15
-                ):
-                    speech = clips[f"paddle_{paddle_row:02d}"]
-                    last_paddle_word = paddle_row
+                elif playing and paddles is not None:
+                    # Read the latest row at playback time so a moving paddle is still heard.
+                    paddle_row = row_for(paddles[PLAYER_NUMBER - 1])
+                    if paddle_row != last_paddle_word:
+                        speech = clips[f"paddle_{paddle_row:02d}"]
+                        last_paddle_word = paddle_row
 
         # Smooth pitch and pan changes without restarting the tone.
         frequencies = np.full(block_size, target_hum_hz, dtype=np.float32)
